@@ -14,6 +14,7 @@ import json
 import datetime
 
 from global_methods import *
+from experiment_logger import trace_memory_write
 
 
 class ConceptNode: 
@@ -49,6 +50,9 @@ class ConceptNode:
 
 class AssociativeMemory: 
   def __init__(self, f_saved): 
+    # Persona assigns this after bootstrap loading. Nodes loaded from disk are
+    # history, while nodes added after that point are cognitive writes to trace.
+    self.owner_name = None
     self.id_to_node = dict()
 
     self.seq_event = []
@@ -204,6 +208,9 @@ class AssociativeMemory:
 
     self.embeddings[embedding_pair[0]] = embedding_pair[1]
 
+    if self.owner_name:
+      trace_memory_write(self.owner_name, node)
+
     return node
 
 
@@ -248,6 +255,9 @@ class AssociativeMemory:
 
     self.embeddings[embedding_pair[0]] = embedding_pair[1]
 
+    if self.owner_name:
+      trace_memory_write(self.owner_name, node)
+
     return node
 
 
@@ -278,6 +288,9 @@ class AssociativeMemory:
     self.id_to_node[node_id] = node 
 
     self.embeddings[embedding_pair[0]] = embedding_pair[1]
+
+    if self.owner_name:
+      trace_memory_write(self.owner_name, node)
         
     return node
 

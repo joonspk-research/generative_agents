@@ -56,3 +56,16 @@ staging_budget_usd = 1.00
 # Experiment logging
 experiment_scenario_id = "datacenter_proposal_v1"
 snapshot_every_n_steps = 50
+
+# Durable cognitive debugging. Disabled runs behave as before. When enabled,
+# cognition.jsonl and llm_calls.jsonl are written under each run's experiment/
+# folder. Full prompts/responses are useful for research debugging but may be
+# large or sensitive, so they have their own switch.
+cognitive_trace_enabled = False
+cognitive_trace_capture_prompts = True
+# 0 relies on normal manual/auto-saves, each of which makes a checkpoint.
+# Set a positive interval only if you need checkpoints more often than saves.
+cognitive_checkpoint_every_n_steps = 0
+# Keep the highest-ranked candidates for each scored retrieval. Selected
+# memories are always among these because retrieval itself selects from the top.
+cognitive_trace_retrieval_candidate_limit = 50

@@ -26,9 +26,22 @@ from persona.cognitive_modules.plan import *
 from persona.cognitive_modules.reflect import *
 from persona.cognitive_modules.execute import *
 from persona.cognitive_modules.converse import *
+from experiment_logger import (get_experiment_logger, scratch_snapshot, state_changes,
+                               summarize_node, trace_cognition)
 from sim_logging import get_logger
 
 log = get_logger("persona")
+
+
+def _retrieval_summary(retrieved):
+  return {
+    focal_point: {
+      "current_event": summarize_node(group.get("curr_event")),
+      "events": [summarize_node(node) for node in group.get("events", [])],
+      "thoughts": [summarize_node(node) for node in group.get("thoughts", [])],
+    }
+    for focal_point, group in (retrieved or {}).items()
+  }
 
 
 class Persona: 
@@ -47,6 +60,7 @@ class Persona:
     # <s_mem> is the persona's associative memory. 
     f_a_mem_saved = f"{folder_mem_saved}/bootstrap_memory/associative_memory"
     self.a_mem = AssociativeMemory(f_a_mem_saved)
+    self.a_mem.owner_name = name
     # <scratch> is the persona's scratch (short term memory) space. 
     scratch_saved = f"{folder_mem_saved}/bootstrap_memory/scratch.json"
     self.scratch = Scratch(scratch_saved)
@@ -219,16 +233,47 @@ class Persona:
           != curr_time.strftime('%A %B %d')):
       new_day = "New day"
     self.scratch.curr_time = curr_time
+    trace_logger = get_experiment_logger()
+    tracing = bool(trace_logger and trace_logger.trace_enabled)
 
     # Main cognitive sequence begins here. 
     log.debug("%s move: perceive", self.name)
     perceived = self.perceive(maze)
+    if tracing:
+      trace_cognition(
+        "perceive", agent=self.name,
+        inputs={"tile": curr_tile, "new_day": new_day},
+        outputs={"events": [summarize_node(node) for node in perceived]},
+        curr_time=curr_time)
     log.debug("%s move: retrieve (perceived=%s)", self.name, len(perceived or []))
     retrieved = self.retrieve(perceived)
+    if tracing:
+      trace_cognition("retrieve", agent=self.name,
+                      inputs={"perceived_ids": [node.node_id for node in perceived]},
+                      outputs={"retrieved": _retrieval_summary(retrieved)},
+                      curr_time=curr_time)
     log.debug("%s move: plan (new_day=%s)", self.name, new_day)
+    before = scratch_snapshot(self.scratch) if tracing else None
     plan = self.plan(maze, personas, new_day, retrieved)
+    if tracing:
+      after = scratch_snapshot(self.scratch)
+      trace_cognition("plan", agent=self.name,
+                      inputs={"new_day": new_day}, outputs={"plan": plan},
+                      changes=state_changes(before, after), curr_time=curr_time)
     log.debug("%s move: reflect", self.name)
+    before = scratch_snapshot(self.scratch) if tracing else None
+    memories_before = len(self.a_mem.id_to_node) if tracing else None
     self.reflect()
+    if tracing:
+      after = scratch_snapshot(self.scratch)
+      trace_cognition(
+        "reflect", agent=self.name,
+        inputs={"memory_count_before": memories_before},
+        outputs={"memory_count_after": len(self.a_mem.id_to_node),
+                 "memory_ids_added": [
+                   f"node_{i}" for i in range(memories_before + 1,
+                                               len(self.a_mem.id_to_node) + 1)]},
+        changes=state_changes(before, after), curr_time=curr_time)
 
     # <execution> is a triple set that contains the following components: 
     # <next_tile> is a x,y coordinate. e.g., (58, 9)
@@ -237,7 +282,16 @@ class Persona:
     #   writing her next novel (editing her novel) 
     #   @ double studio:double studio:common room:sofa
     log.debug("%s move: execute plan=%s", self.name, plan)
-    return self.execute(maze, personas, plan)
+    before = scratch_snapshot(self.scratch) if tracing else None
+    execution = self.execute(maze, personas, plan)
+    if tracing:
+      after = scratch_snapshot(self.scratch)
+      trace_cognition(
+        "execute", agent=self.name, inputs={"plan": plan},
+        outputs={"next_tile": execution[0], "pronunciatio": execution[1],
+                 "description": execution[2]},
+        changes=state_changes(before, after), curr_time=curr_time)
+    return execution
 
 
   def open_convo_session(self, convo_mode): 

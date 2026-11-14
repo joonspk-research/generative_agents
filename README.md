@@ -158,6 +158,44 @@ Stanford's planner only lets a resident choose a house or bedroom whose name con
 - Both logs rotate at 5 MB (five backups kept) and use timestamps with a UTC offset, so they can be lined up against each other.
 - **Per-step state:** `storage/<sim>/movement/<step>.json` and `storage/<sim>/environment/<step>.json`.
 
+### Optional cognitive debugging
+
+For long research runs, the backend can keep a durable audit trail of what each
+agent perceived, retrieved, planned, changed in memory, and executed, together
+with the API requests that supported those decisions. It is disabled by default
+and does not make any additional model calls. Add or change these values in
+`reverie/backend_server/utils.py` before starting the run:
+
+```python
+cognitive_trace_enabled = True
+cognitive_trace_capture_prompts = True
+cognitive_checkpoint_every_n_steps = 0
+cognitive_trace_retrieval_candidate_limit = 50
+```
+
+`cognitive_trace_capture_prompts` stores complete prompts and responses and can
+therefore contain sensitive persona or experiment text. Set it to `False` to
+retain hashes, sizes, model settings, token usage, latency and errors without the
+content. Checkpoints copy complete persona state and can use substantial disk
+space. The value `0` creates them on manual and automatic saves only; set a
+positive interval only if you need additional checkpoints between saves.
+
+The run writes `experiment/cognition.jsonl`, `experiment/llm_calls.jsonl`, and
+`experiment/checkpoints/`. Trace rows carry a global sequence number, run name,
+step, simulation time and agent. A fork retains its parent's saved history and
+discards copied trace rows from steps that occurred after the parent's last save.
+
+Inspect a completed run without making API calls:
+
+```bash
+python scripts/cognition_report.py prod-my-run
+python scripts/cognition_report.py prod-my-run --step 427 --agent "Rachel Nguyen"
+python scripts/cognition_report.py prod-my-run --from-step 400 --to-step 450
+python scripts/cognition_report.py prod-my-run --step 427 --llm --include-prompts
+```
+
+Run a short pilot first and verify these files before starting a multi-hour run.
+
 ### Troubleshooting
 - **Map loads but agents never move:** make sure `reverie.py` is waiting at `Enter option:` after a `run` command and the `simulator_home` tab is open and in focus.
 - **`chat_completion FAILED` in the logs:** check the API key and model name in `utils.py`; the traceback in `reverie/backend_server/logs/datacenter-town.log` shows the provider's error.

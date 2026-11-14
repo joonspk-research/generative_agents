@@ -65,6 +65,10 @@ class ReverieServer:
                fork_sim_code,
                sim_code):
     setup_logging()
+    # Persona construction loads existing memory nodes. Do not let a logger
+    # left by another server instance mistake that bootstrap work for new
+    # cognition in the previous run.
+    set_experiment_logger(None)
     log.info("Forking simulation: fork=%s -> sim=%s", fork_sim_code, sim_code)
     # FORKING FROM A PRIOR SIMULATION:
     # <fork_sim_code> indicates the simulation we are forking from. 
@@ -184,8 +188,23 @@ class ReverieServer:
     scenario_id = globals().get("experiment_scenario_id", "datacenter_proposal_v1")
     self.experiment_logger = ExperimentLogger(
       sim_folder, self.sim_code, self.fork_sim_code,
-      reverie_meta["persona_names"], scenario_id=scenario_id)
-    self.experiment_logger.write_manifest()
+      reverie_meta["persona_names"], scenario_id=scenario_id,
+      trace_enabled=globals().get("cognitive_trace_enabled", False),
+      capture_prompts=globals().get("cognitive_trace_capture_prompts", False),
+      checkpoint_every=globals().get("cognitive_checkpoint_every_n_steps", 0),
+      retrieval_candidate_limit=globals().get(
+        "cognitive_trace_retrieval_candidate_limit", 50))
+    # The copied folder may contain activity after the parent's last save.
+    # The child starts from saved memory at self.step, so that future does not
+    # belong to the fork's history.
+    self.experiment_logger.forget_trace_after(self.step)
+    self.experiment_logger.set_step(self.step, self.curr_time)
+    self.experiment_logger.write_manifest({
+      "start_step": self.step,
+      "start_time": self.curr_time.strftime("%B %d, %Y, %H:%M:%S"),
+      "seconds_per_step": self.sec_per_step,
+      "maze_name": self.maze.maze_name,
+    })
     set_experiment_logger(self.experiment_logger)
 
     # Whispers planned from the dashboard. A fork inherits what is still
@@ -240,6 +259,8 @@ class ReverieServer:
         self.step, self.curr_time, self.personas)
       self.experiment_logger.log_outcomes(
         self.step, self.curr_time, self.personas, note="save")
+      self.experiment_logger.write_checkpoint(
+        self.step, self.curr_time, self.personas, reason="save")
     self.whispers.mark_saved(self.step)
     log.info("Save complete for %s", self.sim_code)
 
@@ -553,7 +574,7 @@ class ReverieServer:
       
         if env_retrieved: 
           if getattr(self, "experiment_logger", None):
-            self.experiment_logger.set_step(self.step)
+            self.experiment_logger.set_step(self.step, self.curr_time)
           # This is where we go through <game_obj_cleanup> to clean up all 
           # object actions that were used in this cylce. 
           for key, val in game_obj_cleanup.items(): 
@@ -666,12 +687,18 @@ class ReverieServer:
           # current time moves by <sec_per_step> amount. 
           self.step += 1
           self.curr_time += datetime.timedelta(seconds=self.sec_per_step)
+          self.experiment_logger.set_step(self.step, self.curr_time)
 
           snap_n = globals().get("snapshot_every_n_steps", 50)
           if (getattr(self, "experiment_logger", None)
               and snap_n and self.step % snap_n == 0):
             self.experiment_logger.log_snapshots(
               self.step, self.curr_time, self.personas)
+
+          checkpoint_n = getattr(self.experiment_logger, "checkpoint_every", 0)
+          if (checkpoint_n and self.step % checkpoint_n == 0):
+            self.experiment_logger.write_checkpoint(
+              self.step, self.curr_time, self.personas, reason="periodic")
 
           log.info("Step %s done in %.2fs -> next_step=%s",
                    self.step - 1, time.time() - step_t0, self.step)

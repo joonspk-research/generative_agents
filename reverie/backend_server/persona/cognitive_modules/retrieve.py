@@ -9,6 +9,8 @@ sys.path.append('../../')
 
 from global_methods import *
 from persona.prompt_template.gpt_structure import *
+from experiment_logger import (get_experiment_logger, summarize_node,
+                               trace_cognition)
 
 from numpy import dot
 from numpy.linalg import norm
@@ -224,7 +226,9 @@ def new_retrieve(persona, focal_points, n_count=30, touch=True):
     focal_points = ["How are you?", "Jane is swimming in the pond"]
   """
   # <retrieved> is the main dictionary that we are returning
-  retrieved = dict() 
+  retrieved = dict()
+  logger = get_experiment_logger()
+  tracing = bool(logger and logger.trace_enabled)
   for focal_pt in focal_points: 
     # Getting all nodes from the agent's memory (both thoughts and events) and
     # sorting them by the datetime of creation.
@@ -237,10 +241,13 @@ def new_retrieve(persona, focal_points, n_count=30, touch=True):
 
     # Calculating the component dictionaries and normalizing them.
     recency_out = extract_recency(persona, nodes)
+    raw_recency = dict(recency_out) if tracing else None
     recency_out = normalize_dict_floats(recency_out, 0, 1)
     importance_out = extract_importance(persona, nodes)
+    raw_importance = dict(importance_out) if tracing else None
     importance_out = normalize_dict_floats(importance_out, 0, 1)  
     relevance_out = extract_relevance(persona, nodes, focal_pt)
+    raw_relevance = dict(relevance_out) if tracing else None
     relevance_out = normalize_dict_floats(relevance_out, 0, 1)
 
     # Computing the final scores that combines the component values. 
@@ -267,9 +274,39 @@ def new_retrieve(persona, focal_points, n_count=30, touch=True):
     # <master_out> has the key of node.id and value of float. Once we get the 
     # highest x values, we want to translate the node.id into nodes and return
     # the list of nodes.
-    master_out = top_highest_x_values(master_out, n_count)
-    master_nodes = [persona.a_mem.id_to_node[key] 
-                    for key in list(master_out.keys())]
+    selected_out = top_highest_x_values(master_out, n_count)
+    master_nodes = [persona.a_mem.id_to_node[key]
+                    for key in list(selected_out.keys())]
+
+    if tracing:
+      limit = logger.retrieval_candidate_limit
+      selected_ids = set(selected_out)
+      candidates = []
+      for rank, (key, combined) in enumerate(master_out.items(), start=1):
+        if rank > limit:
+          break
+        candidates.append({
+          "rank": rank,
+          "selected": key in selected_ids,
+          "memory": summarize_node(persona.a_mem.id_to_node[key]),
+          "scores": {
+            "raw_recency": raw_recency[key],
+            "raw_relevance": raw_relevance[key],
+            "raw_importance": raw_importance[key],
+            "recency": recency_out[key],
+            "relevance": relevance_out[key],
+            "importance": importance_out[key],
+            "combined": combined,
+          },
+        })
+      trace_cognition(
+        "scored_retrieve", agent=persona.name,
+        inputs={"focal_point": focal_pt, "requested_count": n_count,
+                "touch": touch, "candidate_count": len(master_out)},
+        outputs={"selected_ids": list(selected_out),
+                 "candidates": candidates,
+                 "candidates_truncated": len(master_out) > limit},
+        curr_time=persona.scratch.curr_time)
 
     if touch:
       for n in master_nodes:

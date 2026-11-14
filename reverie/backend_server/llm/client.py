@@ -8,14 +8,37 @@ Supports:
 """
 import re
 import time
+import inspect
 from typing import List, Optional
 
 from utils import *
 from sim_logging import get_logger
 from llm import usage
+from experiment_logger import get_experiment_logger
 import run_env
 
 log = get_logger("llm")
+
+
+def _trace_operation():
+  """Name the prompt helper without changing dozens of historical callers."""
+  logger = get_experiment_logger()
+  if not logger or not logger.trace_enabled:
+    return None
+  for frame in inspect.stack()[2:]:
+    filename = frame.filename.replace("\\", "/")
+    if filename.endswith("/run_gpt_prompt.py"):
+      return frame.function
+  return usage.context.get("source")
+
+
+def _trace_llm(messages, response, provider, model, temperature, max_tokens,
+               stop, tokens, seconds, ok=True, error=None, operation=None):
+  logger = get_experiment_logger()
+  if logger:
+    logger.log_llm(messages, response, provider, model, temperature,
+                   max_tokens, stop, tokens, seconds, ok=ok, error=error,
+                   operation=operation)
 
 
 def _chat_model_name(override: Optional[str] = None) -> str:
@@ -54,6 +77,7 @@ def chat_completion(messages,
   # Staging runs use a cheaper model for every chat call (run_env.py).
   model = run_env.chat_model(_chat_model_name(model))
   prompt_chars = sum(len(m.get("content") or "") for m in messages)
+  operation = _trace_operation()
   t0 = time.time()
   log.debug("chat_completion start provider=%s model=%s msgs=%s chars=%s",
             provider, model, len(messages), prompt_chars)
@@ -74,13 +98,18 @@ def chat_completion(messages,
       )
     dt = time.time() - t0
     usage.record("chat", provider, model, *tokens, secs=dt)
+    _trace_llm(messages, out, provider, model, temperature, max_tokens, stop,
+               tokens, dt, operation=operation)
     log.info("chat_completion ok provider=%s model=%s %.2fs out_chars=%s "
              "tokens_in=%s tokens_out=%s", provider, model, dt, len(out or ""),
              tokens[0], tokens[1])
     return out
   except Exception as e:
-    usage.record("chat", provider, model, secs=time.time() - t0, ok=False,
+    dt = time.time() - t0
+    usage.record("chat", provider, model, secs=dt, ok=False,
                  error=e)
+    _trace_llm(messages, None, provider, model, temperature, max_tokens, stop,
+               (0, 0, 0), dt, ok=False, error=e, operation=operation)
     log.exception("chat_completion FAILED provider=%s model=%s after %.2fs",
                   provider, model, time.time() - t0)
     raise
@@ -160,14 +189,23 @@ def get_embedding_vector(text: str, model: Optional[str] = None) -> List[float]:
 
     resp = client.embeddings.create(input=[text], model=model)
     vec = resp.data[0].embedding
-    usage.record("embedding", provider, model,
-                 getattr(resp.usage, "prompt_tokens", 0), secs=time.time() - t0)
+    dt = time.time() - t0
+    input_tokens = getattr(resp.usage, "prompt_tokens", 0)
+    usage.record("embedding", provider, model, input_tokens, secs=dt)
+    logger = get_experiment_logger()
+    if logger:
+      logger.log_embedding(text, provider, model, len(vec), input_tokens, dt)
     log.debug("embedding ok provider=%s model=%s %.2fs dims=%s",
               provider, model, time.time() - t0, len(vec))
     return vec
   except Exception as e:
-    usage.record("embedding", provider, model, secs=time.time() - t0,
+    dt = time.time() - t0
+    usage.record("embedding", provider, model, secs=dt,
                  ok=False, error=e)
+    logger = get_experiment_logger()
+    if logger:
+      logger.log_embedding(text, provider, model, None, 0, dt,
+                           ok=False, error=e)
     log.exception("embedding FAILED provider=%s model=%s after %.2fs",
                   provider, model, time.time() - t0)
     raise
