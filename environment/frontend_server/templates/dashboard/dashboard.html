@@ -297,6 +297,7 @@ table.usage th { color: var(--muted); font-weight: 600; }
 .social .hint { margin: 0; }
 .social svg { width: 100%; height: auto; display: block; }
 .social-edge { stroke: var(--muted); opacity: .65; }
+.social-edge.diffusion { stroke: #26885B; opacity: .82; }
 .social-node { cursor: pointer; outline: none; }
 .social-node circle { stroke: var(--panel); stroke-width: 3; }
 .social-node.selected circle, .social-node:focus circle { stroke: var(--ink); stroke-width: 3; }
@@ -568,8 +569,8 @@ dialog .w-at input { flex: 1 1 200px; width: auto; }
   <section class="card trail" id="trail-card" aria-labelledby="trail-heading">
     <div class="stance-tip" id="trail-tip" hidden></div>
     <div class="trail-head">
-      <h2 id="trail-heading">Where each whisper went</h2>
-      <label class="sr-only" for="trail-select">Whisper to follow</label>
+      <h2 id="trail-heading">Broadcast diffusion</h2>
+      <label class="sr-only" for="trail-select">Broadcast to follow</label>
       <select id="trail-select" class="trail-select" hidden></select>
     </div>
     <p class="trail-summary" id="trail-summary"></p>
@@ -581,6 +582,8 @@ dialog .w-at input { flex: 1 1 200px; width: auto; }
   <section class="card social" id="social-card" aria-labelledby="social-heading">
     <div class="social-head">
       <h2 id="social-heading">Social Interaction Network</h2>
+      <label class="sr-only" for="network-mode">Network view</label>
+      <select id="network-mode" class="trail-select"><option value="stance">Stance</option><option value="diffusion">Broadcast diffusion</option></select>
       <p class="hint" id="social-note"></p>
     </div>
     <div id="social-network"></div>
@@ -1194,6 +1197,38 @@ function whisperStory(w, mentions, conversations) {
           passedOn: Object.keys(heard).filter((n) => !heard[n].told)};
 }
 
+function diffusionStory(w, summary) {
+  const heard = {};
+  for (const n of summary.nodes || []) {
+    if (n.state !== "unknown") heard[n.name] = {step: n.step, time: n.time, told: n.state === "direct"};
+  }
+  const ups = (summary.events || []).filter((e) => e.kind === "mention").map((e) => ({
+    ...e, key: `${e.step}|${(e.speakers || []).join(",")}`, whisper_id: w.id,
+  }));
+  const upKeys = new Set(ups.map((u) => u.key));
+  const talks = (summary.events || []).filter((e) => e.kind === "checked" || e.kind === "unchecked").map((e) => ({
+    step: e.step, time: e.time, speakers: e.speakers, key: `${e.step}|${(e.speakers || []).join(",")}`,
+    said: e.kind === "checked" ? "It didn't come up." : "This one wasn't checked.",
+  }));
+  return {heard, ups, talks: talks.filter((t) => !upKeys.has(t.key)), checked: talks.length,
+    told: Object.keys(heard).filter((n) => heard[n].told),
+    passedOn: Object.keys(heard).filter((n) => !heard[n].told)};
+}
+
+let refreshingDiffusion = null;
+function refreshDiffusion(id) {
+  if (refreshingDiffusion === id || typeof fetch !== "function") return;
+  refreshingDiffusion = id;
+  const target = view ? `/dashboard/run/${encodeURIComponent(view)}/?whisper=${encodeURIComponent(id)}`
+    : `/dashboard/state/?whisper=${encodeURIComponent(id)}`;
+  fetch(target).then((r) => r.json()).then((fresh) => {
+    if (fresh.broadcast_diffusion?.whisper_id === id && data?.sim?.sim_code === fresh.sim?.sim_code) {
+      data.broadcast_diffusion = fresh.broadcast_diffusion;
+      renderTrail(); renderNetwork();
+    }
+  }).catch(() => {}).finally(() => { refreshingDiffusion = null; });
+}
+
 function whisperSummary(story) {
   const told = story.told.length, more = story.passedOn.length;
   return [`Told to ${told} ${told === 1 ? "person" : "people"}.`,
@@ -1225,6 +1260,7 @@ function whisperEvents(story) {
 
 const TRAIL_LEFT = 76, TRAIL_RIGHT = 16, TRAIL_TOP = 12, TRAIL_LANE = 30;
 let trailWhisper = null;
+let networkMode = "stance";
 let trailPts = [];
 let trailMouse = null;
 
@@ -1269,6 +1305,7 @@ function renderTrail() {
   // Newest first, following the latest until a different one is picked.
   const newest = sent.slice().reverse();
   const w = sent.find((x) => x.id === trailWhisper) || newest[0];
+  trailWhisper = w.id;
   paint($("trail-select"), newest.map((x) => {
     const at = parseGameTime(Object.values(x.received)[0].time);
     const text = x.text.length > 70 ? `${x.text.slice(0, 70)}...` : x.text;
@@ -1276,7 +1313,9 @@ function renderTrail() {
   }).join(""));
   $("trail-select").value = w.id;
 
-  const story = whisperStory(w, data?.mentions, data?.conversations);
+  if (data?.broadcast_diffusion?.whisper_id !== w.id) refreshDiffusion(w.id);
+  const d = data?.broadcast_diffusion?.whisper_id === w.id ? data.broadcast_diffusion : null;
+  const story = d ? diffusionStory(w, d) : whisperStory(w, data?.mentions, data?.conversations);
   $("trail-summary").textContent = whisperSummary(story);
 
   // The same axis for every whisper, so picking another one doesn't move anything.
@@ -1467,7 +1506,7 @@ function trailAct(pt) {
   if (convo) showConvo(convo);
 }
 
-$("trail-select").onchange = (e) => { trailWhisper = e.target.value; renderTrail(); };
+$("trail-select").onchange = (e) => { trailWhisper = e.target.value; refreshDiffusion(trailWhisper); renderTrail(); renderNetwork(); };
 function trailHover(ev) {
   const pt = trailNearest(ev);
   if (!pt) { $("trail-chart").style.cursor = ""; trailHide(); return; }
@@ -1803,6 +1842,7 @@ function socialEdgeWidth(count) {
 }
 
 function renderNetwork() {
+  if (typeof networkMode !== "undefined" && networkMode === "diffusion") return renderDiffusionNetwork();
   const network = data?.network;
   const nodes = network?.nodes || (data?.sim?.roster || []).map((a) => ({
     name: a.name, color: "#9299A4", label: "Unrated", score: null,
@@ -1843,6 +1883,34 @@ function renderNetwork() {
   paint($("social-legend"), legend + '<span><i style="background:#9299A4"></i>Unrated</span>');
   $("social-note").textContent = `${network?.conversations || 0} completed conversations, including inherited history. Edges show frequency, not proven causal influence. Colors retain the last valid measurement.`;
 }
+
+function renderDiffusionNetwork() {
+  const summary = data?.broadcast_diffusion;
+  const roster = data?.sim?.persona_order || [];
+  const states = new Map((summary?.nodes || []).map((n) => [n.name, n]));
+  const nodes = roster.map((name) => ({name, ...(states.get(name) || {state: "unknown"})}));
+  if (!nodes.length) { paint($("social-network"), '<div class="empty">No simulation loaded.</div>'); return; }
+  const width = Math.max(280, Math.round($("social-network").clientWidth || 800));
+  const positions = socialPositions(nodes, width), byName = new Map(positions.map((p) => [p.name, p]));
+  const height = Math.max(...positions.map((p) => p.y)) + 78;
+  const edges = (summary?.edges || []).map((e) => {
+    const a = byName.get(e.source), b = byName.get(e.target);
+    if (!a || !b) return "";
+    return `<line class="social-edge diffusion" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke-width="${socialEdgeWidth(e.count)}"><title>${esc(`${e.source} and ${e.target}: ${e.count} confirmed message-carrying conversations. Last: ${e.time || "unknown"}. Not proof of influence.`)}</title></line>`;
+  }).join("");
+  const fill = {unknown: "#9299A4", direct: "#3979C6", diffused: "#26885B"};
+  const circles = nodes.map((n) => {
+    const p = byName.get(n.name), words = n.name.split(" ");
+    const label = n.state === "direct" ? "direct recipient" : n.state === "diffused" ? "confirmed in a carrying conversation" : "no evidence of hearing broadcast";
+    const title = `${n.name}: ${label}${n.time ? ` at ${n.time}` : ""}`;
+    return `<g class="social-node${n.name === selected ? " selected" : ""}" data-network-node="${esc(n.name)}" tabindex="0" role="button" aria-label="${esc(title)}"><title>${esc(title)}</title><circle cx="${p.x}" cy="${p.y}" r="24" fill="${fill[n.state] || fill.unknown}"/><rect class="label-background" x="${p.x - 54}" y="${p.y + 30}" width="108" height="34"/><text x="${p.x}" y="${p.y + 43}"><tspan x="${p.x}">${esc(words[0])}</tspan><tspan x="${p.x}" dy="16">${esc(words.slice(1).join(" "))}</tspan></text></g>`;
+  }).join("");
+  paint($("social-network"), `<svg viewBox="0 0 ${width} ${height}" role="group" aria-label="Confirmed discussions of selected broadcast">${edges}${circles}</svg>`);
+  paint($("social-legend"), '<span><i style="background:#9299A4"></i>No evidence</span><span><i style="background:#3979C6"></i>Direct recipient</span><span><i style="background:#26885B"></i>Confirmed diffusion</span>');
+  $("social-note").textContent = summary?.whisper_id ? "Edges show conversations where the message was confirmed. They do not show proven influence." : "Select a delivered broadcast to follow its diffusion.";
+}
+
+$("network-mode").addEventListener("change", (e) => { networkMode = e.target.value; renderNetwork(); });
 
 $("social-network").addEventListener("click", (e) => {
   const node = e.target.closest("[data-network-node]");
@@ -2202,7 +2270,10 @@ $("btn-fork-here").onclick = () => openRun(view);
 async function poll() {
   clearTimeout(poll.t);
   try {
-    const q = selected ? `?agent=${encodeURIComponent(selected)}` : "";
+    const params = new URLSearchParams();
+    if (selected) params.set("agent", selected);
+    if (trailWhisper) params.set("whisper", trailWhisper);
+    const q = params.size ? `?${params}` : "";
     const res = await fetch(`/dashboard/state/${q}`);
     data = await res.json();
     data.liveSim = data.sim?.sim_code;

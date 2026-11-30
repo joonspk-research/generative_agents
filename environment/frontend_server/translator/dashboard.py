@@ -23,7 +23,7 @@ from django.shortcuts import render
 from django.views.decorators.http import require_POST
 
 from translator.views import _pid_alive as _alive
-from translator.social_network import network_summary
+from translator.social_network import network_summary, broadcast_summary
 
 log = logging.getLogger("frontend.dashboard")
 
@@ -137,6 +137,10 @@ def _whispers(sim):
 def _mentions(sim, start):
   """Where whispers came up in conversation, for the whisper chart."""
   return _run_log(sim, "whisper_mentions.jsonl", 2000, start)
+
+
+def _broadcast_diffusion(sim, names, step, whisper_id):
+  return broadcast_summary(sim, names, step, whisper_id)
 
 
 def _view_history(sim, persona):
@@ -264,14 +268,19 @@ def dashboard_run(request, sim):
   }
   if view["agent"]:
     view["agent"]["history"] = _view_history(sim, agent)
+  whispers = _whispers(sim)
+  whisper_id = request.GET.get("whisper")
+  if not whisper_id or not any(w.get("id") == whisper_id and w.get("received") for w in whispers):
+    whisper_id = next((w.get("id") for w in reversed(whispers) if w.get("received")), None)
   return JsonResponse({
     "sim": view,
     "conversations": _run_log(sim, "conversations.jsonl", 300, start),
     "events": _run_log(sim, "events.jsonl", 300, start),
     "opinions": _opinions(sim, start),
-    "whispers": _whispers(sim),
+    "whispers": whispers,
     "mentions": _mentions(sim, start),
     "network": network_summary(sim, names, view["step"]),
+    "broadcast_diffusion": _broadcast_diffusion(sim, names, view["step"], whisper_id),
     "results": [r for r in _tail_jsonl(RESULT_FILE, 400) if r.get("sim") == sim][-60:],
   })
 
@@ -317,9 +326,14 @@ def dashboard_state(request):
     data["conversations"] = _run_log(sim, "conversations.jsonl", 300, start)
     data["events"] = _run_log(sim, "events.jsonl", 300, start)
     data["opinions"] = _opinions(sim, start)
-    data["whispers"] = _whispers(sim)
+    data["whispers"] = whispers = _whispers(sim)
     data["mentions"] = _mentions(sim, start)
     data["network"] = network_summary(sim, state.get("persona_order", []), state["step"])
+    whisper_id = request.GET.get("whisper")
+    if not whisper_id or not any(w.get("id") == whisper_id and w.get("received") for w in whispers):
+      whisper_id = next((w.get("id") for w in reversed(whispers) if w.get("received")), None)
+    data["broadcast_diffusion"] = _broadcast_diffusion(
+      sim, state.get("persona_order", []), state["step"], whisper_id)
     # Results from before runs were tagged have no "sim"; keep showing those.
     data["results"] = [r for r in data["results"] if r.get("sim") in (None, sim)]
   data["sim"] = state

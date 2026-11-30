@@ -74,6 +74,35 @@ def _opinion(row):
           "scoring_version": version or "legacy_direct"}
 
 
+def _whisper_event(row):
+  if not isinstance(row, dict) or row.get("op") != "sent":
+    return None
+  if not isinstance(row.get("id"), str) or not isinstance(row.get("agent"), str):
+    return None
+  step = row.get("step")
+  if type(step) is not int or step < 0:
+    return None
+  return {"id": row["id"], "agent": row["agent"], "step": step,
+          "time": row.get("time")}
+
+
+def _mention_event(row):
+  if not isinstance(row, dict) or _step(row) is None:
+    return None
+  mentions = []
+  for m in row.get("mentions") or []:
+    if (isinstance(m, dict) and isinstance(m.get("whisper_id"), str)
+        and isinstance(m.get("speaker"), str) and isinstance(m.get("quote"), str)):
+      mentions.append({"whisper_id": m["whisper_id"], "speaker": m["speaker"],
+                       "quote": m["quote"], "how": m.get("how"),
+                       "new_hearers": [n for n in m.get("new_hearers", []) if isinstance(n, str)]})
+  checked = [x for x in row.get("checked", []) if isinstance(x, str)]
+  failed = [x for x in row.get("failed", []) if isinstance(x, str)]
+  speakers = [x for x in row.get("speakers", []) if isinstance(x, str)]
+  return {"step": row["step"], "time": row.get("time"), "speakers": speakers,
+          "checked": checked, "failed": failed, "mentions": mentions}
+
+
 class _History:
   def __init__(self):
     self.identity = None
@@ -174,7 +203,107 @@ class NetworkHistory:
     return self.value
 
 
+class BroadcastHistory:
+  """Complete, compact diffusion evidence reconstructed from authoritative logs."""
+  def __init__(self):
+    self.deliveries, self.mentions, self.conversations = _History(), _History(), _History()
+    self.key, self.value = None, None
+
+  def summary(self, folder, names, step, whisper_id):
+    self.deliveries.read(os.path.join(folder, "whispers.jsonl"), _whisper_event)
+    self.mentions.read(os.path.join(folder, "whisper_mentions.jsonl"), _mention_event)
+    self.conversations.read(os.path.join(folder, "conversations.jsonl"), _conversation)
+    # Mention logs are emitted only after a completed transcript was checked;
+    # they hold the compact participant/evidence record needed for diffusion.
+    cutoff = min(step, max(self.deliveries.max_step, self.mentions.max_step,
+                           self.conversations.max_step))
+    key = (tuple(names), cutoff, whisper_id, self.deliveries.revision,
+           self.mentions.revision, self.conversations.revision)
+    if key == self.key:
+      return self.value
+    nodes = {n: {"name": n, "state": "unknown", "step": None, "time": None}
+             for n in names}
+    events, edges = [], {}
+    if whisper_id:
+      for row in self.deliveries.rows:
+        if row["id"] == whisper_id and row["agent"] in nodes and row["step"] <= step:
+          n = nodes[row["agent"]]
+          if n["step"] is None or row["step"] < n["step"]:
+            n.update(state="direct", step=row["step"], time=row["time"])
+          events.append({"kind": "direct", "step": row["step"], "time": row["time"],
+                         "agent": row["agent"]})
+      seen = set()
+      mention_keys = set()
+      checked_keys = set()
+      for row in self.mentions.rows:
+        row_key = (row["step"], tuple(sorted(set(row["speakers"]))))
+        if whisper_id in row["checked"]:
+          checked_keys.add(row_key)
+        if row["step"] > step:
+          continue
+        m = next((x for x in row["mentions"] if x["whisper_id"] == whisper_id), None)
+        if not m:
+          continue
+        mention_keys.add((row["step"], tuple(sorted(set(row["speakers"])))) )
+        events.append({"kind": "mention", "step": row["step"], "time": row["time"],
+                       "speakers": row["speakers"], "speaker": m["speaker"],
+                       "quote": m["quote"], "how": m["how"],
+                       "new_hearers": m["new_hearers"]})
+        for name in row["speakers"]:
+          if name in nodes:
+            n = nodes[name]
+            if n["state"] != "diffused":
+              n.update(state="diffused", step=row["step"], time=row["time"])
+        participants = sorted(set(x for x in row["speakers"] if x in nodes))
+        signature = (row["step"], tuple(participants), m["speaker"], m["quote"])
+        if signature not in seen:
+          seen.add(signature)
+          for a, b in itertools.combinations(participants, 2):
+            pair = (a, b)
+            edge = edges.setdefault(pair, {"source": a, "target": b, "count": 0,
+                                           "step": -1, "time": None, "quotes": []})
+            edge["count"] += 1
+            if row["step"] >= edge["step"]:
+              edge.update(step=row["step"], time=row["time"])
+            if len(edge["quotes"]) < 5:
+              edge["quotes"].append({"step": row["step"], "time": row["time"],
+                                     "speaker": m["speaker"], "quote": m["quote"]})
+        for name in m["new_hearers"]:
+          n = nodes.get(name)
+          if n and n["state"] == "unknown":
+            n.update(state="diffused", step=row["step"], time=row["time"])
+      # Complete transcript history lets the client show checked negative
+      # conversations and distinguish them from conversations not judged yet.
+      for row in self.conversations.rows:
+        if row["step"] > step:
+          continue
+        participants = tuple(sorted(set(row["speakers"])))
+        key = (row["step"], participants)
+        if len(participants) < 2 or key in seen:
+          continue
+        if key in mention_keys or key in checked_keys:
+          continue
+        knows = any(n in nodes and nodes[n]["state"] != "unknown" for n in participants)
+        if knows:
+          events.append({"kind": "unchecked", "step": row["step"],
+                         "time": row["time"], "speakers": list(participants)})
+      for row in self.mentions.rows:
+        if row["step"] <= step and whisper_id in row["checked"]:
+          participants = tuple(sorted(set(row["speakers"])))
+          has_mention = any(e["kind"] == "mention" and e["step"] == row["step"]
+                            and tuple(sorted(set(e["speakers"]))) == participants for e in events)
+          if not has_mention:
+            events.append({"kind": "checked", "step": row["step"], "time": row["time"],
+                           "speakers": row["speakers"]})
+    events.sort(key=lambda x: (x["step"], x["kind"]))
+    self.value = {"whisper_id": whisper_id, "nodes": list(nodes.values()),
+                  "edges": [edges[k] for k in sorted(edges)], "events": events}
+    self.key = key
+    return self.value
+
+
 _cache = OrderedDict()
+_broadcast_cache = OrderedDict()
 _lock = threading.RLock()
 
 
@@ -188,3 +317,13 @@ def network_summary(sim, names, step):
     while len(_cache) > 8:
       _cache.popitem(last=False)
     return history.summary(folder, names, step)
+
+
+def broadcast_summary(sim, names, step, whisper_id):
+  folder = os.path.abspath(os.path.join("storage", sim, "experiment"))
+  with _lock:
+    history = _broadcast_cache.setdefault(folder, BroadcastHistory())
+    _broadcast_cache.move_to_end(folder)
+    while len(_broadcast_cache) > 8:
+      _broadcast_cache.popitem(last=False)
+    return history.summary(folder, names, step, whisper_id)
